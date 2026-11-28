@@ -18,6 +18,7 @@ from analysis import (
     digest,
     evidence,
     synth_input,
+    synthesize,
     validate_claims,
 )
 from exports import workbook
@@ -61,6 +62,27 @@ class Pilot(unittest.TestCase):
             quote="We went to schools.",
             finding="A respondent reported school visits.",
         )
+
+    def test_groq_analysis_and_synthesis(self):
+        api = Mock()
+
+        def reply(payload):
+            return SimpleNamespace(choices=[SimpleNamespace(
+                finish_reason="stop", message=SimpleNamespace(content=json.dumps(payload))
+            )])
+
+        claim = {"statement": "The respondent described school visits.", "evidence_ids": ["E-1"]}
+        api.chat.completions.create.side_effect = [
+            reply({"findings": [self.item]}), reply({"claims": [claim]})
+        ]
+        for_model = "openai/gpt-oss-20b"
+        findings = analyze(api, for_model, self.clean, self.f, provider="groq")
+        self.assertEqual(findings[0]["quote"], self.item["quote"])
+        items = [{"id": "E-1", "quote": self.item["quote"], "code": self.item["code"]}]
+        self.assertEqual(synthesize(api, for_model, "Where?", items, provider="groq"), [claim])
+        for call in api.chat.completions.create.call_args_list:
+            self.assertTrue(call.kwargs["response_format"]["json_schema"]["strict"])
+        api.responses.parse.assert_not_called()
 
     def test_scope(self):
         self.assertFalse(self.s.list_docs(B, self.pid))
@@ -184,6 +206,7 @@ class Pilot(unittest.TestCase):
 
     def test_upload_run_review_through_ui(self):
         a = self.app(B)
+        a.secrets["AI_PROVIDER"] = "openai"
         a.secrets["OPENAI_API_KEY"] = "test-only"
         next(r for r in a.radio if r.label == "Workspace").set_value(
             "Import transcript"
@@ -203,6 +226,7 @@ class Pilot(unittest.TestCase):
         fake.responses.parse.return_value = SimpleNamespace(
             output_parsed=Coding(findings=[sample])
         )
+        next(c for c in a.checkbox if c.label.startswith("I may send")).check().run()
         with patch("openai.OpenAI", return_value=fake):
             next(b for b in a.button if b.label == "Run OpenAI analysis").click().run()
         self.assertFalse(a.error.values)
@@ -224,6 +248,31 @@ class Pilot(unittest.TestCase):
         ).run()
         self.assertFalse(m.error.values)
         self.assertTrue(m.get("iframe"))
+
+    def test_default_groq_ui_uses_only_groq_key(self):
+        app = self.app(A)
+        app.secrets["GROQ_API_KEY"] = "groq-test-only"
+        app.secrets["OPENAI_API_KEY"] = "unused-test-key"
+        next(r for r in app.radio if r.label == "Workspace").set_value("Analysis and review").run()
+        picker = next(s for s in app.selectbox if s.label == "Groq model")
+        self.assertEqual(picker.value, "openai/gpt-oss-20b")
+        picker.set_value("openai/gpt-oss-120b").run()
+        run = next(b for b in app.button if b.label == "Run Groq analysis")
+        self.assertTrue(run.disabled)
+        next(c for c in app.checkbox if c.label.startswith("I may send")).check().run()
+        fake = Mock()
+        fake.chat.completions.create.return_value = SimpleNamespace(
+            choices=[SimpleNamespace(finish_reason="stop",
+                                     message=SimpleNamespace(content=json.dumps({"findings": [self.item]})))]
+        )
+        with patch("openai.OpenAI", return_value=fake) as make_client:
+            next(b for b in app.button if b.label == "Run Groq analysis").click().run()
+        self.assertFalse(app.error.values)
+        self.assertEqual(make_client.call_args.kwargs["api_key"], "groq-test-only")
+        self.assertEqual(make_client.call_args.kwargs["base_url"], "https://api.groq.com/openai/v1")
+        event = self.s.get(A, self.pid, self.tid)["history"][-1]
+        self.assertEqual((event["provider"], event["model"]), ("groq", "openai/gpt-oss-120b"))
+        fake.responses.parse.assert_not_called()
 
     def test_role_dashboards(self):
         for who, expected in [(A, "1"), (B, "0"), (P, "1"), (M, "1")]:
